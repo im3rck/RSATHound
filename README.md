@@ -2,35 +2,41 @@
 
 Active Directory enumeration via ADWS (port 9389) using native Windows RSAT cmdlets. Output is compatible with [BofHound](https://github.com/coffeegist/bofhound) for ingestion into BloodHound CE.
 
-Based on [ShadowHound](https://github.com/Friends-Security/ShadowHound) by Yehuda Smirnov ([@yudasm_](https://twitter.com/yudasm_)).
+Built on top of [ShadowHound](https://github.com/Friends-Security/ShadowHound) by [Yehuda Smirnov](https://github.com/yudasm).
 
 ---
 
-## Why ADWS
+## Why ADWS over LDAP
 
-Active Directory Web Services runs on all domain controllers by default on TCP/9389. Queries over ADWS arrive at the DC as localhost LDAP — the source IP in event logs is 127.0.0.1, not the querying host. This makes ADWS collection significantly harder to attribute than standard LDAP enumeration, and it avoids the `LDAPSearch` event in Windows `DeviceEvents` telemetry entirely.
+Standard AD enumeration tools (SharpHound, ADExplorer, pyLdapSearch) query LDAP directly on port 389/636. This shows up in multiple telemetry sources: MDE's `DeviceEvents` table logs `LdapSearch` actions from the querying host, Defender for Identity can flag known-malicious LDAP filters, and the source IP of the querying machine is recorded in Directory Service event logs on the DC.
 
-Because RSATHound uses native PowerShell RSAT cmdlets (`Get-ADObject`, `Get-ADRootDSE`), the traffic is indistinguishable from routine domain administration via the Active Directory PowerShell module or the AD Administrative Center.
+ADWS sidesteps all of this. The protocol wraps LDAP queries inside SOAP messages, transmitted over TCP/9389 using Microsoft's .NET `NetTCPBinding` channel (NMF framing, NNS authentication, NBFSE binary XML encoding). The ADWS process on the DC (`Microsoft.ActiveDirectory.WebServices.exe`) unpacks the SOAP envelope and issues the LDAP query locally. The practical consequences:
+
+- **LDAP query logs on the DC show source IP `127.0.0.1`**, not the querying host. The ADWS service is making a loopback LDAP call. Many SIEM rules and MDI detections key on source IP — localhost is typically excluded or ignored.
+- **MDE's `LdapSearch` telemetry does not fire.** The `DeviceEvents` `LdapSearch` action type hooks the Win32 LDAP client (`wldap32.dll`) on the querying endpoint. ADWS traffic goes through the .NET WCF stack, not `wldap32`, so there is nothing to instrument.
+- **The traffic is encrypted by default.** `NetTCPBinding` enforces `EncryptAndSign` protection, so the SOAP payloads (and the embedded LDAP queries) are not visible to network inspection without TLS interception.
+- **The traffic blends in.** RSAT cmdlets, the AD Administrative Center, and various Microsoft management tools all use ADWS. A `Get-ADObject` call from RSATHound is protocol-identical to one from an admin's PowerShell session.
+
+The querying account is still visible in Kerberos authentication logs (4768/4769) and logon events (4624) on the DC — ADWS does not hide *who* is authenticating, only the nature of the queries and the source host at the LDAP layer.
+
+FalconForce's [SOAPHound research](https://falconforce.nl/soaphound-tool-to-collect-active-directory-data-via-adws/) first documented this technique publicly. ShadowHound by Yehuda Smirnov adapted the approach to use native PowerShell RSAT cmdlets, avoiding the need to introduce a .NET binary. RSATHound extends ShadowHound with checkpointing, parallel collection, preset queries, ACL scanning, and a live WPF status window.
 
 ---
 
 ## Requirements
 
-- Windows host with the `ActiveDirectory` PowerShell module installed (RSAT)
-- Domain connectivity to the target DC on TCP/9389
+- Windows host with the `ActiveDirectory` PowerShell module (RSAT feature)
+- Network connectivity to the target DC on TCP/9389
 - Domain user credentials (standard user is sufficient for most collection)
 
-The tool does not require compilation, binary execution, or elevated privileges for read operations.
+No compilation, no binary drops, no elevated privileges for read operations.
 
 ---
 
 ## Installation
 
 ```powershell
-# Dot-source the script to load the functions into your session
 . .\RSATHound.ps1
-
-# Verify
 RSATHound -Help
 ```
 
@@ -42,13 +48,13 @@ RSATHound -Help
 # Kerberoastable accounts
 RSATHound -Server 10.10.10.1 -OutputFilePath C:\output\kerberoast.log -Preset Kerberoast
 
-# Who has dangerous rights over high-value objects
+# Dangerous ACLs on high-value objects
 RSATHound -Server 10.10.10.1 -OutputFilePath C:\output\acl.log -ScanACLs Privileged
 
-# What can a specific account do across all high-value objects
+# What can jdoe do?
 RSATHound -Server 10.10.10.1 -OutputFilePath C:\output\acl.log -ScanACLs Privileged -ScanACLsIdentity jdoe
 
-# Full domain collection with SplitSearch (large environments)
+# Full domain collection (large environments)
 RSATHound -Server 10.10.10.1 -OutputFilePath C:\output\full.log -SplitSearch
 ```
 
@@ -59,118 +65,104 @@ RSATHound -Server 10.10.10.1 -OutputFilePath C:\output\full.log -SplitSearch
 | Parameter | Description |
 |-----------|-------------|
 | `-Server` | DC to query (IP or hostname) |
-| `-OutputFilePath` | **Required.** Output file path. Use `.log` extension for BofHound compatibility. |
+| `-OutputFilePath` | **Required.** Output file path |
 | `-LdapFilter` | Custom LDAP filter. Default: `(ObjectGuid=*)` |
-| `-SearchBase` | Base DN. Auto-discovered from RootDSE if omitted. |
-| `-PageSize` | ADWS page size. Default: 1000. Reduce to 50–100 over unstable tunnels. |
-| `-QueryTimeoutSeconds` | Inactivity timeout per query in seconds. Default: 300. |
-| `-Credential` | PSCredential for alternate credentials. |
-| `-Preset` | Built-in targeted query. See [Presets](#presets). |
-| `-Letter` | Restrict query to objects whose name starts with this character. Cannot combine with `-SplitSearch`. Quote special chars: `-Letter '('` |
-| `-ScanACLs` | Scan for dangerous ACEs on the specified object class. See [ACL Scanning](#acl-scanning). |
-| `-ScanACLsTarget` | Scan ACLs on one specific object (sAMAccountName or DN). |
-| `-ScanACLsIdentity` | Filter ACL output to entries matching this identity. |
-| `-SplitSearch` | Split enumeration by top-level container. Use on large domains. |
-| `-SkipRanges` | Skip alphabetic range queries, go straight to per-letter. |
-| `-MaxParallel` | Max parallel runspaces for SplitSearch. Default: 4. Reduce over slow tunnels. |
-| `-ParsedContainers` | File of already-processed DNs to skip (requires `-SplitSearch`). |
-| `-Recurse` | Recursively retry failed containers (requires `-SplitSearch`). |
-| `-Certificates` | Enumerate PKI/ADCS objects under Configuration NC. |
-| `-Help` | Print full help with examples. |
+| `-SearchBase` | Base DN. Auto-discovered from RootDSE if omitted |
+| `-PageSize` | ADWS page size. Default: 1000. Use 50–100 over tunnels |
+| `-QueryTimeoutSeconds` | Inactivity timeout per query. Default: 300 |
+| `-Credential` | PSCredential for alternate credentials |
+| `-Preset` | Built-in targeted query (see [Presets](#presets)) |
+| `-Letter` | Restrict to objects starting with this character. Cannot combine with `-SplitSearch` |
+| `-ScanACLs` | Scan for dangerous ACEs on a given object class (see [ACL Scanning](#acl-scanning)) |
+| `-ScanACLsTarget` | Scan ACLs on one specific object (sAMAccountName or DN) |
+| `-ScanACLsIdentity` | Filter ACL output to entries matching this identity |
+| `-SplitSearch` | Split by top-level container for parallel enumeration |
+| `-SkipRanges` | Skip alphabetic range queries, go straight to per-letter |
+| `-MaxParallel` | Max parallel runspaces for SplitSearch. Default: 4 |
+| `-ParsedContainers` | File of already-processed DNs to skip (requires `-SplitSearch`) |
+| `-Recurse` | Recursively retry failed containers (requires `-SplitSearch`) |
+| `-Certificates` | Enumerate PKI/ADCS objects under Configuration NC |
+| `-Help` | Full help with examples |
 
 ---
 
 ## Presets
 
-Presets auto-resolve the LDAP filter and search base from RootDSE. No manual filter construction needed. Most presets run as a single direct query with no alphabetic splitting.
+Presets auto-resolve the LDAP filter and search base from RootDSE. Most run as a single direct query — no alphabetic splitting.
 
-| Preset | What it collects |
-|--------|-----------------|
-| `ADCS` | PKI objects: CAs, templates, OIDs (Configuration NC) |
+| Preset | What it finds |
+|--------|---------------|
+| `ADCS` | CAs, certificate templates, OIDs (Configuration NC) |
 | `AdminCount` | Users with `adminCount=1` |
-| `ASREPRoast` | Users with pre-authentication disabled |
-| `BadSuccessor` | dMSA objects (requires WS2025 DC) |
+| `ASREPRoast` | Users with pre-auth disabled |
+| `BadSuccessor` | dMSA objects (WS2025 DCs) |
 | `BadSuccessorKDS` | KDS Root Key objects |
 | `Computers` | All computer objects |
-| `ConstrainedDelegation` | Accounts with `msDS-AllowedToDelegateTo` set |
+| `ConstrainedDelegation` | Accounts with `msDS-AllowedToDelegateTo` set (excludes DCs) |
 | `DisabledAccounts` | Disabled user accounts |
 | `DnsAdmins` | Recursive members of DnsAdmins |
 | `DomainAdmins` | Recursive members of Domain Admins |
 | `EnterpriseAdmins` | Recursive members of Enterprise Admins |
-| `Exchange` | Exchange server objects in Configuration NC |
+| `Exchange` | Exchange server objects (Configuration NC) |
 | `FineGrainedPSO` | Fine-grained password policy objects |
 | `gMSA` | Group Managed Service Accounts |
 | `GPOs` | Group Policy Container objects |
-| `Kerberoast` | Enabled users with SPNs set (excludes krbtgt) |
-| `LAPS` | Computers with LAPS data (legacy or Windows LAPS) |
-| `LAPSv2` | Computers with Windows LAPS (`msLAPS-EncryptedPassword`) |
-| `MachineAccountQuota` | Domain object (`ms-DS-MachineAccountQuota`) |
+| `Kerberoast` | Enabled users with SPNs (excludes krbtgt and disabled) |
+| `LAPS` | Computers with LAPS passwords set (legacy `ms-Mcs-AdmPwd` or Windows LAPS) |
+| `LAPSv2` | Computers with Windows LAPS (`msLAPS-EncryptedPassword`) specifically |
+| `MachineAccountQuota` | Domain object (`ms-DS-MachineAccountQuota` attribute) |
 | `MSSQL` | User accounts with `MSSQLSvc` SPNs |
-| `NeverLogon` | Enabled accounts with no recorded logon |
-| `PasswordIssues` | Enabled users: pwd never expires, not required, or reversible |
-| `PreWindows2000` | Pre-Windows 2000 Compatible Access group membership |
+| `NeverLogon` | Enabled users that have never logged on |
+| `PasswordIssues` | Enabled users: password never expires, not required, or stored reversibly |
+| `PreWindows2000` | Pre-Windows 2000 Compatible Access group (membership = broad anonymous read) |
 | `ProtectedUsers` | Recursive members of Protected Users |
 | `RBCD` | Objects with `msDS-AllowedToActOnBehalfOfOtherIdentity` set |
 | `SCCM` | SCCM site and management point objects |
 | `SchemaAdmins` | Recursive members of Schema Admins |
-| `ServiceAccounts` | All user accounts with SPNs set (superset of Kerberoast) |
+| `ServiceAccounts` | All user accounts with SPNs (superset of Kerberoast — includes disabled) |
 | `ShadowCredentials` | Objects with `msDS-KeyCredentialLink` set |
 | `SIDHistory` | Objects with `sIDHistory` set |
 | `Sites` | AD site objects |
-| `StaleComputers` | Enabled computers with no logon in 90+ days, or never logged on |
+| `StaleComputers` | Enabled computers with no logon in 90+ days, or that have never logged on |
 | `Subnets` | AD subnet objects |
 | `Trusts` | Domain trust objects |
 | `UnconstrainedDelegation` | Computers with unconstrained delegation (excludes DCs) |
 
-> **DCSync:** DCSync rights cannot be enumerated via LDAP filter. Use `-ScanACLs Domain` and filter the resulting CSV for the replication right GUIDs (`1131f6aa-...`, `1131f6ad-...`).
+**A note on LAPS presets:** The `LAPS` and `LAPSv2` filters match on LAPS password attributes. These attributes are only visible to accounts with explicit read delegation (typically members of a LAPS password readers group). Standard domain users will get 0 results even if every machine has LAPS deployed. If the preset returns nothing, it's a permissions issue, not a data issue.
 
-### Using presets on slow domains
+**DCSync:** DCSync rights are ACL-based — there is no LDAP attribute that marks an account as having replication permissions. Use `-ScanACLs Domain` and filter the resulting CSV for the replication right GUIDs: `1131f6aa-9c07-11d1-f79f-00c04fc2dcd2` (DS-Replication-Get-Changes) and `1131f6ad-9c07-11d1-f79f-00c04fc2dcd2` (DS-Replication-Get-Changes-All).
 
-On large or slow domains where preset queries time out, pass `-SkipRanges` alongside the preset:
-
-```powershell
-RSATHound -Server 10.10.10.1 -OutputFilePath C:\output\admincount.log `
-  -Preset AdminCount -SkipRanges -QueryTimeoutSeconds 3600 -PageSize 50
-```
+**Group membership presets** (`DomainAdmins`, `EnterpriseAdmins`, `SchemaAdmins`, `ProtectedUsers`, `DnsAdmins`) use recursive `memberOf` (LDAP_MATCHING_RULE_IN_CHAIN) and assume the group lives at its default location `CN=<GroupName>,CN=Users,<domain>`. If the group has been moved (uncommon but possible in hardened environments), the preset will return 0 results. Pass the correct DN via a custom `-LdapFilter` instead.
 
 ---
 
 ## ACL Scanning
 
-RSATHound can scan AD object ACLs for dangerous permissions without requiring PowerView or additional tooling. It uses `Get-Acl` against the `AD:` PSDrive, which routes over ADWS.
+RSATHound scans AD object DACLs for dangerous permissions using `Get-Acl` against the `AD:` PSDrive, which routes over ADWS.
 
-Rights flagged: `GenericAll`, `GenericWrite`, `WriteDACL`, `WriteOwner`, `WriteProperty`, `AllExtendedRights`, `Self`
+**Rights flagged:** `GenericAll`, `GenericWrite`, `WriteDACL`, `WriteOwner`, `WriteProperty`, `AllExtendedRights`, `Self`
 
-Inherited ACEs are excluded. Default noise exclusions: SYSTEM, Administrators, Domain Admins, Enterprise Admins, Creator Owner, Key Admins, Account Operators, Backup Operators.
+Inherited ACEs are excluded by default. Built-in noise filtering skips SYSTEM, BUILTIN\Administrators, Domain Admins, Enterprise Admins, Creator Owner, Key Admins, Enterprise Key Admins, Account Operators, and Backup Operators.
 
-Output is written to `<OutputFilePath>.acls.csv`.
+Output: `<OutputFilePath>.acls.csv`
 
 ### Scan modes
 
-**`-ScanACLs Privileged`** (recommended)
-
-Scans the domain object, all `adminCount=1` groups, all GPOs, and top-level OUs. This covers every meaningful ACL abuse path in a typical environment while keeping the object count manageable on large domains.
+**`-ScanACLs Privileged`** — recommended starting point. Scans the domain object, `adminCount=1` groups, all GPOs, and top-level OUs. Covers the meaningful abuse paths while keeping object count manageable.
 
 ```powershell
 RSATHound -Server 10.10.10.1 -OutputFilePath C:\output\acl.log -ScanACLs Privileged
 ```
 
-**`-ScanACLs <class>`**
+**`-ScanACLs <class>`** — scan a specific class: `Domain`, `Groups`, `OUs`, `GPOs`, `Users`, `Computers`, `All`.
 
-Scan a specific object class: `Domain`, `Groups`, `OUs`, `GPOs`, `Users`, `Computers`, `All`.
-
-**`-ScanACLsTarget <sAMAccountName|DN>`**
-
-Single-object ACL check. Accepts a sAMAccountName or full DN. Fast — one `Get-Acl` call, no enumeration.
+**`-ScanACLsTarget <sAMAccountName|DN>`** — single-object check. One `Get-Acl` call, no enumeration.
 
 ```powershell
 RSATHound -Server 10.10.10.1 -OutputFilePath C:\output\acl.log -ScanACLsTarget "Domain Admins"
-RSATHound -Server 10.10.10.1 -OutputFilePath C:\output\acl.log -ScanACLsTarget "CN=Domain Admins,CN=Users,DC=corp,DC=local"
 ```
 
-**`-ScanACLsIdentity <string>`**
-
-Filter ACL output to entries where the identity matches the provided string. Use with `-ScanACLs Privileged` to answer "what can this account do?".
+**`-ScanACLsIdentity <string>`** — filter output to ACEs matching a specific identity. Combine with `-ScanACLs Privileged` to answer "what can this account do across high-value objects?"
 
 ```powershell
 RSATHound -Server 10.10.10.1 -OutputFilePath C:\output\acl.log -ScanACLs Privileged -ScanACLsIdentity jdoe
@@ -180,43 +172,36 @@ RSATHound -Server 10.10.10.1 -OutputFilePath C:\output\acl.log -ScanACLs Privile
 
 ## Large Domain Collection
 
-On domains with hundreds of thousands of objects, a single `(ObjectGuid=*)` query will time out. RSATHound handles this with two strategies:
+A single `(ObjectGuid=*)` query will time out on domains with hundreds of thousands of objects. RSATHound handles this automatically.
 
-**Flat mode with alphabetic splitting** (default for unconstrained collection)
+### Flat mode (default)
 
-Queries are split into alphabetic ranges (a–f, g–m, n–s, t–z, 0–9, symbols). If a range times out, it falls back automatically to per-letter queries. Segment files are written to a `_segments/` subdirectory. On completion, segments are assembled into the main output file with DN-based deduplication.
+Queries split into alphabetic ranges (a–f, g–m, n–s, t–z, 0–9, symbols, other). If a range times out, it falls back to per-letter queries automatically. Segment files go into a `_segments/` subdirectory. On completion, segments are assembled into the final output with DN-based deduplication.
 
 ```powershell
-# Default: tries ranges first, falls back to per-letter on timeout
 RSATHound -Server 10.10.10.1 -OutputFilePath C:\output\full.log
-
-# Skip range attempts, go straight to per-letter
-RSATHound -Server 10.10.10.1 -OutputFilePath C:\output\full.log -SkipRanges -PageSize 50
 ```
 
-**SplitSearch mode**
+### SplitSearch mode
 
-Discovers top-level containers and enumerates each in parallel (default 4 concurrent runspaces). Each container uses the same range/letter fallback as flat mode.
+Discovers top-level containers and enumerates each in parallel. Each container uses the same range/letter fallback internally.
 
 ```powershell
 RSATHound -Server 10.10.10.1 -OutputFilePath C:\output\full.log -SplitSearch
-
-# Reduce parallelism over slow tunnels
 RSATHound -Server 10.10.10.1 -OutputFilePath C:\output\full.log -SplitSearch -MaxParallel 2
 ```
 
-**Letter-scoped collection**
+### Letter-scoped collection
 
-Restrict a query to objects starting with a specific character. Useful for targeted collection or manual resume of a specific letter:
+Restrict to objects starting with a specific character:
 
 ```powershell
-RSATHound -Server 10.10.10.1 -OutputFilePath C:\output\users_c.log `
-  -LdapFilter "(objectClass=user)" -Letter c
+RSATHound -Server 10.10.10.1 -OutputFilePath C:\output\users_c.log -LdapFilter "(objectClass=user)" -Letter c
 ```
 
 ### Tunnel stability
 
-When collecting over an unstable tunnel (SOCKS proxy, SSH forward, etc.), reduce page size significantly:
+Over SOCKS proxies or SSH tunnels, reduce page size and increase timeout:
 
 ```powershell
 -PageSize 50 -QueryTimeoutSeconds 3600
@@ -226,26 +211,24 @@ When collecting over an unstable tunnel (SOCKS proxy, SSH forward, etc.), reduce
 
 ## Resume
 
-If a collection is interrupted, re-run with the same `-OutputFilePath`. RSATHound reads the checkpoint file (`<OutputFilePath>.checkpoint`) and skips completed ranges and letters.
+Re-run with the same `-OutputFilePath`. RSATHound reads `<OutputFilePath>.checkpoint` and skips completed ranges/letters/containers.
 
 ```powershell
-# Resume — picks up from last checkpoint automatically
 RSATHound -Server 10.10.10.1 -OutputFilePath C:\output\full.log -PageSize 50
 ```
 
-To force a fresh run, delete `<OutputFilePath>.checkpoint`.
+Delete the `.checkpoint` file to force a fresh run.
 
 ---
 
 ## BofHound Integration
 
-Use `ConvertTo-BofHound` to prepare output files for BofHound ingestion. It stages files with `.log` extension and normalised line endings into a `bofhound_staging/` subdirectory, then prints the ready-to-run BofHound command.
+`ConvertTo-BofHound` stages output files with `.log` extension and Unix line endings into a `bofhound_staging/` subdirectory.
 
 ```powershell
 ConvertTo-BofHound -InputPath C:\output\domain1
 ```
 
-Output:
 ```
 [+] Staged: kerberoast.log -> kerberoast.log
 [+] Staged (CRLF fixed): admincount.log -> admincount.log
@@ -255,7 +238,7 @@ Output:
     bofhound -i "C:\output\domain1\bofhound_staging" -o <output_dir>
 ```
 
-Transfer the `bofhound_staging/` directory to your Linux machine and run BofHound there. Import the resulting JSON into BloodHound CE.
+Transfer `bofhound_staging/` to your Linux box, run BofHound, import the JSON into BloodHound CE.
 
 ---
 
@@ -270,14 +253,14 @@ RSATHound -Server 10.10.10.1 -OutputFilePath C:\output\badsuccessor.log -Preset 
 
 # ACL scanning
 RSATHound -Server 10.10.10.1 -OutputFilePath C:\output\acl.log -ScanACLs Privileged
-RSATHound -Server 10.10.10.1 -OutputFilePath C:\output\acl.log -ScanACLs Privileged -ScanACLsIdentity jdoe
 RSATHound -Server 10.10.10.1 -OutputFilePath C:\output\acl.log -ScanACLsTarget "Domain Admins"
+RSATHound -Server 10.10.10.1 -OutputFilePath C:\output\acl.log -ScanACLs Privileged -ScanACLsIdentity jdoe
 
 # Alternate credentials
 $cred = Get-Credential
 RSATHound -Server 10.10.10.1 -OutputFilePath C:\output\kerberoast.log -Preset Kerberoast -Credential $cred
 
-# Slow domain / tunnel-stable collection
+# Slow domain / tunnel collection
 RSATHound -Server 10.10.10.1 -OutputFilePath C:\output\admincount.log `
   -Preset AdminCount -SkipRanges -QueryTimeoutSeconds 3600 -PageSize 50
 
@@ -285,12 +268,8 @@ RSATHound -Server 10.10.10.1 -OutputFilePath C:\output\admincount.log `
 RSATHound -Server 10.10.10.1 -OutputFilePath C:\output\msol.log `
   -LdapFilter "(sAMAccountName=MSOL_*)" -SkipRanges
 
-# Full collection with SplitSearch
+# Full collection
 RSATHound -Server 10.10.10.1 -OutputFilePath C:\output\full.log -SplitSearch -PageSize 100
-
-# Letter-scoped collection
-RSATHound -Server 10.10.10.1 -OutputFilePath C:\output\users_c.log `
-  -LdapFilter "(objectClass=user)" -Letter c
 
 # Prepare for BofHound
 ConvertTo-BofHound -InputPath C:\output\domain1
@@ -300,21 +279,28 @@ ConvertTo-BofHound -InputPath C:\output\domain1
 
 ## Detection
 
-RSATHound queries are logged by the DC with source IP `127.0.0.1` and the authenticating user shown as the querying account. The process on the DC side is `Microsoft.ActiveDirectory.WebServices.exe`.
+ADWS collection is not invisible. It is harder to attribute at the LDAP layer, but there are several detection surfaces.
 
-Detection opportunities:
+**What defenders can see:**
 
-- Unusual volume of ADWS queries from a non-administrative user
-- `Microsoft.ActiveDirectory.WebServices.exe` processing large query volumes in a short window
-- Network connections from unexpected hosts to DC TCP/9389
-- Elastic detection rule: [Potential Enumeration via Active Directory Web Service](https://www.elastic.co/guide/en/security/current/potential-enumeration-via-active-directory-web-service.html)
+- Kerberos authentication logs (4768/4769) and logon events (4624) on the DC still show the querying account and the source host IP. ADWS hides the query source from LDAP logs, not from authentication logs.
+- Network connections to DC TCP/9389 from hosts that don't normally use RSAT or AD management tools.
+- `Microsoft.ActiveDirectory.WebServices.exe` processing an unusual volume of queries in a short window — observable via process-level monitoring on the DC.
+- Elastic's [Potential Enumeration via Active Directory Web Service](https://www.elastic.co/guide/en/security/current/potential-enumeration-via-active-directory-web-service.html) rule monitors for processes loading AD modules and connecting to port 9389.
+- Increasing the Directory Service diagnostics `Field Engineering` registry key (`HKLM\SYSTEM\CurrentControlSet\Services\NTDS\Diagnostics`) from 0 to 5 enables verbose LDAP query logging on the DC, which will capture ADWS-proxied queries (though with 127.0.0.1 as source).
 
-Defenders should baseline normal ADWS usage (RSAT-using admins, scheduled tasks) before building detection rules, as false positive rate is high in environments with active AD management tooling.
+**What defenders cannot easily see:**
+
+- LDAP query content on the wire — `NetTCPBinding` encrypts the SOAP payloads by default.
+- `LdapSearch` events in MDE `DeviceEvents` — ADWS bypasses the `wldap32.dll` hook that generates this telemetry.
+- Source host attribution in standard LDAP event logs — queries arrive from 127.0.0.1.
+
+Defenders should baseline normal ADWS usage in their environment (RSAT admins, scheduled tasks, SCCM) before writing detection rules. False positive rates are high in environments with active AD management tooling.
 
 ---
 
 ## Credits
 
-- [Yehuda Smirnov](https://github.com/yudasm_) — ShadowHound tool and RSAT collection approach
-- [FalconForce](https://github.com/FalconForceTeam/SOAPHound) — SOAPHound and original ADWS offensive research
+- [Yehuda Smirnov](https://github.com/yudasm) — [ShadowHound](https://github.com/Friends-Security/ShadowHound) and the RSAT-based ADWS collection approach
+- [FalconForce](https://falconforce.nl/soaphound-tool-to-collect-active-directory-data-via-adws/) — SOAPHound and the original public research on ADWS for offensive AD enumeration
 - [coffeegist](https://github.com/coffeegist/bofhound) — BofHound
