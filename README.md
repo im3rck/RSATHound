@@ -2,8 +2,6 @@
 
 Active Directory enumeration via ADWS (port 9389) using native Windows RSAT cmdlets. Output is compatible with [BofHound](https://github.com/coffeegist/bofhound) for ingestion into BloodHound CE.
 
-Built on top of [ShadowHound](https://github.com/Friends-Security/ShadowHound) by [Yehuda Smirnov](https://github.com/yudasm).
-
 ---
 
 ## Why ADWS over LDAP
